@@ -11,9 +11,11 @@ There are plenty of cookbooks out there and they require that you do a lot of *m
 
 ---
 
-## CURRENT VERSION: 10.0 (20261113.1730)
+## CURRENT VERSION: 10.01 (20261211.0928)
 
-**This version rewrites the possible. It is NOT backwards compatible AT ALL.** 
+**Version 10 rewrites the possible. It is NOT backwards compatible AT ALL.** 
+
+(10.01 - HAProxy restart misconfig issue fixed!)
 
 **And so, what's new?**
 - **THE YAKKO BLOG!** I will plead guilty of not doing this before, but TTLA (that's a Red Hat leadership program) prompted me to do it. Read all about it at the ["Yep, a YAKKO Blog"](https://ozchamo.github.io/yakko-blog) - well, there's only one post there for now...
@@ -24,7 +26,7 @@ There are plenty of cookbooks out there and they require that you do a lot of *m
 - The HAProxy is even more dynamic now. It may teach you a lesson or two in fact, as adding nodes or changing master scheduling can force you to better understand the ingress controller pods ... so don't blame it on YAKKO
 - Tested on RHEL 10.2, Fedora 44/45.
 - Tested with OpenShift 4.22 and 5.01
-- Little bug fixes
+- Little bug fixes (10.01 fixes the HAProxy not coming up properly configured on cluster restart)
 
 **What else is in the works?**
 - **GPUMAP** coming up real soon now! It didn't make it into this release, but it's in the works already and two GPUs on my test system are waiting to get mapped and used with OpenShift AI.
@@ -247,7 +249,7 @@ Calling 'yakko infra' (with no options) will always remind you of the following:
         - nodelogs        ->  Display the logs of a particular node
         - sshtonode       ->  Provide terminal access to an individual cluster node
         - changeaccess    ->  Enable/disable OpenShift access by other clients in your network
-        - updateservices  ->  Update supporting services for cluster (virt network/HAproxy/virtqemud)
+        - updateservices  ->  Update supporting services for cluster (virt network/HAProxy/virtqemud)
         - listresources   ->  Print a summary of services and files in use by the (YAKKO) cluster
         - listclusters    ->  Print a list of all YAKKO clusters installed on this host
         - describehw      ->  Describe the harware supporting the installation
@@ -301,7 +303,7 @@ Relates to the mundane tasks related to the infrastructure of the cluster and th
         - nodelogs        ->  Display the logs of a particular node
         - sshtonode       ->  Provide terminal access to an individual cluster node
         - changeaccess    ->  Enable/disable OpenShift access by other clients in your network
-        - updateservices  ->  Update supporting services for cluster (virt network/HAproxy/virtqemud)
+        - updateservices  ->  Update supporting services for cluster (virt network/HAProxy/virtqemud)
         - listresources   ->  Print a summary of services and files in use by the (YAKKO) cluster
         - listclusters    ->  Print a list of all YAKKO clusters installed on this host
         - describehw      ->  Describe the harware supporting the installation
@@ -397,7 +399,7 @@ Although it may be convenient and desired for your system, it also leaves the do
 ---
 ## LOOKING FOR OLDER "WHAT'S NEW(s)"?
 
-## CURRENT VERSION: 10.0 (20261113.1730)
+## CURRENT VERSION: 10.01 (20261211.0928)
 - Added "infra adddisk" option - you can now add virtual disks (/dev/vdX) to a node
   (Particularly useful when hosting large languange models)
   See KB: https://access.redhat.com/solutions/4952011

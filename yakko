@@ -1,8 +1,8 @@
 #!/bin/bash
 #set -x; export  PS4='Line ${LINENO}: '
 
-YAKKOVERSION=10.0
-YAKKODATE=20261113.1730
+YAKKOVERSION=10.01
+YAKKODATE=20261211.0928
 
 ###########################################################################
 # YAKKO - Yet another KVM Konfigurator for OpenShift
@@ -933,6 +933,7 @@ install-libvirt-modular-services() {
 	# MODULAR DAEMONS: virtqemud
 	# MODULAR DAEMONS SECONDARY: virtinterfaced virtnetworkd virtnodedevd virtnwfilterd virtsecretd virtstoraged
 	#
+
 	if [ "$YAKKOHOSTOSNAME" == "fedora" ]
 	then
 		if [ "$YAKKOHOSTOSRELEASE" -lt 36  ]
@@ -1069,6 +1070,7 @@ process-system-service-state() {
 	done
 	stop-spinner
 
+	RETURNVALUE=0
 	if [ $WAITCYCLES -eq 0 ]
 	then
 		if  [ $EXITONFAIL == Y ]
@@ -1077,9 +1079,13 @@ process-system-service-state() {
 		else
 			print-in-colour orange "ATTENTION: Failed to restart service [${SYSTEMSERVICENAME}]."
 		fi
+		RETURNVALUE=1
 	fi
 
 	[ "$BEQUIET" == "N" ] && blank-line
+
+	return $RETURNVALUE
+
 }
 
 set-selinux-state() {
@@ -2716,7 +2722,6 @@ check-api-server() {
 			# is it REALLY available?
 			source ${YAKKODIRECTORY}/${LOGINCOMMANDFILE} 2>&1 | grep -e "Unable to connect to the server: EOF" &>/dev/null
 			[ $? -eq 0 ] && RESULTAPICHECK=1
-			#RESULTAPICHECK=0
 		fi
 	elif [ "$1" == "exit" ]
 	then
@@ -2733,6 +2738,12 @@ check-cluster-power() {
 
 	MASTERUPCOUNT=$(virsh list --all | grep "master-" | grep running | grep -c ${YAKKOID})
 	MASTERSUSPENDEDCOUNT=$(virsh list --all | grep "master-" | grep pause | grep -c ${YAKKOID})
+
+	if [ $MASTERNODECOUNT -eq 2 ]
+	then
+		# This is a TNA cluster, side case
+		((MASTERSUSPENDEDCOUNT--))
+	fi
 
 	if [ ${MASTERSUSPENDEDCOUNT} -eq ${MASTERNODECOUNT} ]
 	then
@@ -2940,7 +2951,7 @@ update-services() {
 			}
 		done
 
-		echo "- Starting HAproxy service..."
+		echo "- Reconfiguring HAproxy service..."
 		update-haproxy-config-file 
 
 		echo "- Re/starting HTTPD service..."
@@ -3290,13 +3301,6 @@ update-yakko-host-ip() {
 	sed -i "/YAKKOHOSTIP/c\YAKKOHOSTIP=${YAKKOHOSTIP}" ${CLUSTERCONFIGFILE} &>/dev/null
 }
 
-update-haproxy-access() {
-
-	# $1 is 0 for open access and 1 for closed access (host only)
-	HAPROXYACCESS=$1
-	sed -i "/HAPROXYACCESS/c\HAPROXYACCESS=${HAPROXYACCESS}" ${CLUSTERCONFIGFILE} &>/dev/null
-}
-
 update-cluster-version() {
 
 	CURRENTCLUSTERVERSION=$(${OCCOMMAND} get clusterversion -o jsonpath='{.items[].status.history[].version}' 2>/dev/null)
@@ -3329,13 +3333,45 @@ update-dnsmasq-config-file() {
 
 }
 
+update-haproxy-access() {
+
+	# $1 is 0 for open access and 1 for closed access (host only)
+	HAPROXYACCESS=$1
+	sed -i "/HAPROXYACCESS/c\HAPROXYACCESS=${HAPROXYACCESS}" ${CLUSTERCONFIGFILE} &>/dev/null
+}
+
+build-haproxy-header() {
+	# THIS ALL GOES TO AN HAPROXY CONFIG FILE. No other echoes!
+	echo "defaults"
+	echo "    mode http"
+	echo "    option http-server-close"
+	echo "    option redispatch"
+	echo "    option dontlognull"
+	echo "    timeout connect          10s"
+	echo "    timeout client           1m"
+	echo "    timeout server           1m"
+	echo "    timeout queue            1m"
+	echo "    timeout http-request     10s"
+	echo "    timeout http-keep-alive  10s"
+	echo "    retries                  3"
+	echo "    timeout check            10s"
+	echo "    maxconn                  3000"
+	echo
+}
+
 build-haproxy-config-section() {
 
 	# This is just to avoid repetion and errors
+	# CALL EXAMPLES:
+	# build-haproxy-config-section api-server 6443 master
+    # build-haproxy-config-section machine-config-server 22623 master
+	# build-haproxy-config-section ingress-router 80 worker
+	# build-haproxy-config-section ingress-router 443 worker
 
-	SECTIONNAME=$1
-	PORT=$2
-	NODETYPE=$3
+	SECTIONNAME=$1 # one of api-server machine-config-server ingress-router
+	PORT=$2	       # port for proxy ingress
+	shift;shift
+	SERVERLIST="$*"
 
 	if [ ${HAPROXYACCESS} -eq 0 ]
 	then
@@ -3351,96 +3387,62 @@ build-haproxy-config-section() {
 	echo "    mode tcp"
 	echo "    balance source"
 
-	# Specifying nodetype means we will depend on what the cluster already has
-	# If the cluster has API issues BECAUSE of no API server, then we create a haproxy for this problem
-	check-api-server 
-	if [ $? -eq 0 ] # The API server is good
-	then
-		for CANDIDATENODE in $(${OCCOMMAND} get nodes | grep ${NODETYPE} | awk '{ print $1 }')
-		do
-			# This gets us NODENAME
-			get-node-ip-address ${CANDIDATENODE}
-			NODEID=$(echo $CANDIDATENODE | cut -f1 -d.)
-	
-			if [ $MASTERNODECOUNT -eq 2 ]
+	for CANDIDATENODE in $SERVERLIST
+	do
+		# This gets us NODENAME
+		get-node-ip-address ${CANDIDATENODE}
+		NODEID=$(echo $CANDIDATENODE | cut -f1 -d.)
+
+		if [ $MASTERNODECOUNT -eq 2 ]
 			then
-				if [ "$NODEID" == "master-2" ]
-				then
-					# This is a TNA, master-2 should receive no traffic!
-					continue
-				fi
-			fi
-			[ -n "${NODEIPADDRESS}" ] && echo "    server ${NODEIPADDRESS} ${NODEIPADDRESS}:${PORT} check inter 1s"
-		done
-	else
-		# since we have to resort to virsh, we look for 'node' not 'worker'
-		[ $NODETYPE == worker ] && NODETYPE=node
-		for CANDIDATENODE in $(virsh list --all | grep ${YAKKOID} | awk '{ print $2 }' | grep $NODETYPE)
-		do
-			# This gets us NODENAME
-			get-node-ip-address ${CANDIDATENODE}
-			NODEID=$(echo $CANDIDATENODE | cut -f1 -d.)
-	
-			if [ $MASTERNODECOUNT -eq 2 ]
+			if [ "$NODEID" == "master-2" ]
 			then
-				if [ "$NODEID" == "master-2" ]
-				then
-					# This is a TNA, master-2 should receive no traffic!
-					continue
-				fi
+				# This is a TNA, master-2 should receive no traffic!
+				continue
 			fi
-			[ -n "${NODEIPADDRESS}" ] && echo "    server ${NODEIPADDRESS} ${NODEIPADDRESS}:${PORT} check inter 1s"
-		done
-	fi
+		fi
+		[ -n "${NODEIPADDRESS}" ] && echo "    server ${NODEIPADDRESS} ${NODEIPADDRESS}:${PORT} check inter 1s"
+	done
+
 	echo
 }
 
 update-haproxy-config-file() {
 
+	# This dynamic process creates a new haproxy loadbalancer config file based on the state of the cluster
+	
 	# See the below for loadbalancer info
 	# https://docs.openshift.com/container-platform/4.1/installing/installing_bare_metal/installing-bare-metal.html#installation-network-user-infra_installing-bare-metal
-
-	# this creates a new haproxy loadbalancer config file based on the state of the cluster
-	# infra nodes are accounted for as workers (called node-*) so they can be used for 80/443
-
-	#BTW, see this for the importance of updated HAProxy
-	#https://bugzilla.redhat.com/show_bug.cgi?id=2025555
-
-	echo "Rebuilding HAProxy config file..."
-
-	# Defaults example at
 	# https://docs.openshift.com/container-platform/4.8/installing/installing_bare_metal/installing-bare-metal-network-customizations.html
+	# see this for the importance of updated HAProxy: https://bugzilla.redhat.com/show_bug.cgi?id=2025555
 	# Scroll to "Example load balancer configuration for user-provisioned clusters" section!
 
+	[ $MASTERNODECOUNT -eq 1 ] && MASTERLIST="master-0"
+	[ $MASTERNODECOUNT -eq 2 ] && MASTERLIST="master-0 master-1"
+	[ $MASTERNODECOUNT -eq 3 ] && MASTERLIST="master-0 master-1 master-2"
+	# We can get a more accurate picture using 'oc' and looking at the ingress pods
+	# BUT! because there is no accurate haproxy it's best to dive into the node to find the pods for ingress
+	INGRESSCANDIDATELIST=$($OCCOMMAND --server=https://${MASTER0IP}:6443 --insecure-skip-tls-verify get pods -n openshift-ingress -o jsonpath='{.items[*].spec.nodeName}')
+	if [ -z "$INGRESSCANDIDATELIST" ]
+	then
+		INGRESSCANDIDATELIST=$MASTERLIST
+	fi
+
 	{
-		echo "defaults"
-		echo "    mode http"
-		echo "    option http-server-close"
-		echo "    option redispatch"
-		echo "    option dontlognull"
-		echo "    timeout connect          10s"
-		echo "    timeout client           1m"
-		echo "    timeout server           1m"
-		echo "    timeout queue            1m"
-		echo "    timeout http-request     10s"
-		echo "    timeout http-keep-alive  10s"
-		echo "    retries                  3"
-		echo "    timeout check            10s"
-		echo "    maxconn                  3000"
-		echo
-
-		build-haproxy-config-section api-server 6443 master
-		build-haproxy-config-section machine-config-server 22623 master
-
-		build-haproxy-config-section ingress-router 80 worker 
-		build-haproxy-config-section ingress-router 443 worker 
+		build-haproxy-header	
+		build-haproxy-config-section machine-config-server 22623 $MASTERLIST
+		build-haproxy-config-section api-server 6443 $MASTERLIST
+		build-haproxy-config-section ingress-router 80 $INGRESSCANDIDATELIST 
+		build-haproxy-config-section ingress-router 443 $INGRESSCANDIDATELIST
 	} > ${STUBFILES}/haproxy.cfg
 
 	cp ${STUBFILES}/haproxy.cfg ${SYSTEMSTUBFILE_HAPROXY}
-
-	echo "Restarting HAProxy..."
 	process-system-service-state restart haproxy quiet
-	echo "HAProxy restarted."
+	if [ $? -ne 0 ]
+	then
+		print-in-colour red "ERROR: HAProxy failed to start. Check the following config for content and syntax:"
+		echo                "       ${SYSTEMSTUBFILE_HAPROXY}" 
+	fi
 }
 
 check-nested-virtualisation-enabled() {
@@ -3594,7 +3596,7 @@ ocp-setup-env-config() {
 		{
 			# Adding the path at the front so that this oc overrides others for this cluster
 			echo export KUBECONFIG=${CLUSTERSETUPDIR}/auth/kubeconfig
-			echo PATH=${YAKKODIRECTORY}/bin:/root/.local/bin:/root/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
+			echo PATH="\$PATH:${YAKKODIRECTORY}/bin"
 		}  > ${OCPSETUPENV}
 		chmod +x ${OCPSETUPENV}
 	fi
@@ -3707,7 +3709,9 @@ yakko-infra-operations() {
     			then
 					print-in-colour orange  "This cluster was cloned from host $(cat ${YAKKOHOME})."
 					install-required-yakko-packages
+					echo
 					install-libvirt-modular-services
+					echo
 					hostname > ${YAKKODIRECTORY}/${YAKKOHOME} 
 
 					# All hurdles are cleared. we update the cluster login file
@@ -4240,7 +4244,7 @@ EOFSYSTEMDFILE
 		echo "        - e.g.: yakko infra addnode 3 2 6000"
 		echo
 
-		WORKERNODECOUNT=1
+		NEWWORKERNODECOUNT=1
 		if [ -n "$1" -a -n "$2" -a -n "$3" ]
 		then
 			# Automation: 
@@ -4257,7 +4261,7 @@ EOFSYSTEMDFILE
 				echo "ERROR: RAM size needs to be at least $MINWORKERRAMSIZE"
 				cleanup-and-exit 1
 			fi
-			WORKERNODECOUNT=$PARAMWORKERNODECOUNT
+			NEWWORKERNODECOUNT=$PARAMWORKERNODECOUNT
 			WORKERVCPUS=$PARAMWORKERVCPUS
 			WORKERRAMSIZE=$PARAMWORKERRAMSIZE
 		else
@@ -4319,7 +4323,7 @@ EOFSYSTEMDFILE
 		process-stage-build-ocp-workernodes progress
 
 		# This sets CSRAPPROVALPID for later use below
-		csr-approval start ${WORKERNODECOUNT}
+		csr-approval start ${NEWWORKERNODECOUNT}
 
 		trap 'echo;echo "Node [${NEWNODENAME}] has not joined the cluster - deleting..."; delete-kvm-machine ${NEWNODENAME}; cleanup-and-exit 1' SIGINT
 
@@ -4335,7 +4339,7 @@ EOFSYSTEMDFILE
 		# NEWNODELIST was populated during process-stage-build-ocp-workernodes
 
 		CHECKINTERVAL=15
-		THISADDNODETIMEOUT=$((${ADDNODETIMEOUT} * ${WORKERNODECOUNT}))
+		THISADDNODETIMEOUT=$((${ADDNODETIMEOUT} * ${NEWWORKERNODECOUNT}))
 
 		print-in-colour lightblue  "Waiting up to $(($ADDNODETIMEOUT /60)) minutes to complete the node addition(s) - (Time start: $(date +%H:%M%p))"
 		echo
@@ -4347,8 +4351,10 @@ EOFSYSTEMDFILE
 				${OCCOMMAND} get node ${EACHNODE} 2>/dev/null  | grep -v NAME | grep -v "NotReady" | grep Ready  &>/dev/null
 				if [ $? -eq 0 ]
 				then 
-					echo "Node (${EACHNODE}) has been added to the cluster and is in READY state "
-					echo
+					# Increase the worker node counter
+					((WORKERNODECOUNT++))
+					sed -i "s/^WORKERNODECOUNT=.*/WORKERNODECOUNT=${WORKERNODECOUNT}/" ${CLUSTERCONFIGFILE} 2>/dev/null
+					echo "- Node (${EACHNODE}) has been added to the cluster and is in READY state "
 					NEWNODELIST=$(echo ${NEWNODELIST} | sed -e "s/\ *${EACHNODE}//")
 				fi
 				sleep ${CHECKINTERVAL}
@@ -4367,15 +4373,13 @@ EOFSYSTEMDFILE
 			done
 		done 
 		
-		# Increase the worker node counter
-		((WORKERNODECOUNT++))
-		sed -i "s/^WORKERNODECOUNT=.*/WORKERNODECOUNT=${WORKERNODECOUNT}/" ${CLUSTERCONFIGFILE} 2>/dev/null
-
-		echo "Reconfiguring HAProxy..."
-		update-haproxy-config-file
-
 		csr-approval stop
 		sleep ${CHECKINTERVAL} # we wait a cycle for the sleep to let go + 1 second
+
+		#and we update the haproxy
+		echo "Updating HAProxy configuration..."
+		update-haproxy-config-file
+		check-for-error-and-exit $? "Could not start HA Proxy, the cluster cannot function without this."
 
 		if [ ${ADDNODETIMEOUT} -le 0 ]
 		then
@@ -4449,7 +4453,7 @@ EOFSYSTEMDFILE
 		fi
 
 		# Drain the node...
-		${OCCOMMAND} adm drain ${NODENAME} --force=true --ignore-daemonsets
+		${OCCOMMAND} adm drain ${NODENAME} --force=true --ignore-daemonsets --delete-emptydir-data
 		${OCCOMMAND} delete node ${NODENAME}
 
 		# Delete the VM
@@ -4459,15 +4463,17 @@ EOFSYSTEMDFILE
 		((WORKERNODECOUNT--))
 		sed -i "s/^WORKERNODECOUNT=.*/WORKERNODECOUNT=${WORKERNODECOUNT}/" ${CLUSTERCONFIGFILE} 2>/dev/null
 
-		# Update the virtual network
-		cat ${NETWORKXML} | grep ${NODENAME} > ${DHCPXMLTMPFILE} #It's way too hard to pass this as an argument below!
-		sed -i "/${NODENAME}/d" ${NETWORKXML}
-		restart-virtual-network delete ip-dhcp-host # this knows of ${DHCPXMLTMPFILE}
-
 		#and we update the haproxy
+		sleep 5 # Give some time for any ingress pods reporting to clear and new to appear
 		echo
+		echo "Updating HAProxy configuration..."
 		update-haproxy-config-file
 		check-for-error-and-exit $? "Could not start HA Proxy, the cluster cannot function without this."
+
+		if [ $WORKERNODECOUNT -eq 0 ]
+		then
+			print-in-colour orange "$'NOTE: This cluster has no more worker nodes.\n      You may need to enabled scheduling for the masters"
+		fi
 	fi
 
 
@@ -7482,7 +7488,7 @@ process-stage-create-ingestmanifestsandignition() {
 			${OCPINSTALLSOURCE}/openshift-install create manifests --dir=${CLUSTERSETUPDIR} --log-level "${OCPINSTLOGLEVEL}"
 			check-for-error-and-exit $? "Could not create OCP manifests"
 
-			if [ ${WORKERNODECOUNT} -le 1 ]
+			if [ ${WORKERNODECOUNT} -le 1 -o ${MASTERNODECOUNT} -eq 1 ]
 			then
 				echo
 				print-in-colour orange "NOTICE: This configuration requires that master nodes be labelled SCHEDULABLE"
@@ -7633,7 +7639,14 @@ process-stage-build-ocp-workernodes() {
 
 		advance-stage-progression "KVM Worker Node(s) Configuration"  && return
 
-		NODESTOBUILD=${WORKERNODECOUNT}
+		if [ -n "$NEWWORKERNODECOUNT" ]
+		then
+			# The stage was called from addnode
+			NODESTOBUILD=${NEWWORKERNODECOUNT}
+		else
+			# The stage was called from a new cluster build
+			NODESTOBUILD=${WORKERNODECOUNT}
+		fi
 
 		if [ $NODESTOBUILD -eq 0 ]
 		then
@@ -9122,13 +9135,13 @@ process-stage-postinstall() {
 	[ $1 == "rollback" ] && {
 		# The user may have requested the cluster to start-up on boot, that needs to go
 
+		rollback-stage-progression "Post-install user-defined steps"
 		start-cluster-on-host-boot-status
 		if [ $? -eq 0 ]
 		then
 			echo "Removing systemd file for cluster startup on host boot"
 			rm $SYSTEMDFILE
 		fi
-		rollback-stage-progression "Post-install user-defined steps"
 	}
 
 }
@@ -9217,6 +9230,23 @@ yakko-process-stages() {
 ########## MAIN ###MAIN :)
 ##########  If this were a different programming language, you would call this a "main()".... ########
 ######################################################################################################
+
+# FIRST! We check if the BIOS has KVM enabled. No point in doing anything else.
+
+lscpu | grep Model | grep -i AMD &>/dev/null
+if [ $? -eq 0 ]
+then
+	dmesg | grep -i SVM | grep -i disabled | grep -i bios &>/dev/null
+	[ $? -eq 0 ] && \
+		check-for-error-and-exit 1 "Your system does not have KVM/SVM enabled in BIOS.\n       Enable AMD-V for AMD CPUs in your BIOS before continuing"
+fi
+lscpu | grep Model | grep -i INTEL &>/dev/null
+if [ $? -eq 0 ]
+then
+	dmesg | grep -i kvm | grep -i disabled | grep -i bios $>/dev/null
+	[ $? -eq 0 ] && \
+	check-for-error-and-exit 1 "Your system does not have KVM/VT-x enabled in BIOS.\n       Enable VT-x for Intel CPUs in your BIOS before continuing"
+fi
 
 # if the user passed a parameter, let's capture it here... it could be "infra" or "ops"
 YAKKOCALLOPTION=$1
@@ -9430,11 +9460,9 @@ then
 	set-selinux-perms exec ${CANDIDATEYAKKODIRECTORY}/${YAKKOSCRIPTNAME}
 	check-for-error-and-exit $? "Could not set ${CANDIDATEYAKKODIRECTORY}/${YAKKOSCRIPTNAME} selinux permissions"
 
-	# Now we check/install packages!
+	# We ensure the system meets all requirements
 	install-required-yakko-packages
 	echo
-
-	# We enable/check the required services - YAKKO 8.0
 	install-libvirt-modular-services
 	echo
 
@@ -9556,9 +9584,15 @@ then
 		# the hostname in ${YAKKOHOME} won't agree. We care because we may need 
 		# to check that all packages are installed in this new host
 		echo "It appears that you are running this on a different host from the original install."
-		echo "YAKKO needs to check that all required packages are installed."
+		echo "YAKKO needs to check all requirements are met."
 		echo
+
+		# We ensure the system meets all requirements
 		install-required-yakko-packages
+		echo
+		install-libvirt-modular-services
+		echo
+	
 		# and we update the hostname we ran this up from.
 		# this should get us there for clones!
 		hostname > ${YAKKOHOME}
@@ -9666,9 +9700,9 @@ then
 			if [[ "$1" =~ $NUMBERRE ]] && [[ "$2" =~ $NUMBERRE ]]
 			then 
 				MASTERNODECOUNT=$1
-				if [[ ! ( $MASTERNODECOUNT -eq 1 || $MASTERNODECOUNT -eq 3 ) ]]
+				if [[ $MASTERNODECOUNT -lt 1 || $MASTERNODECOUNT -gt 3 ]]
 				then
-					cleanup-and-exit 1 orange "ERROR: 'buildclusterfromdefaults': master node count must be 1 or 3"
+					cleanup-and-exit 1 orange "ERROR: 'buildclusterfromdefaults': master node count must be between 1 and 3 (where 2 is a TNA cluster)"
 				fi
 				WORKERNODECOUNT=$2
 				if [ $WORKERNODECOUNT -lt 0 -o $WORKERNODECOUNT -gt 5 ]
@@ -9697,7 +9731,7 @@ then
 				[ $? -ne 0 ] && cleanup-and-exit 1 "OK, no further action."
 			else
 				echo "You must call 'buildclusterfromdefaults' with two numbers:"
-				echo "the number of masters (1 or 3) and the numer of workers (up to 5)"
+				echo "the number of masters (1 - 3) and the numer of workers (up to 5)"
 				echo
 				echo "Example: yakko buildclusterfromdefaults 3 2"
 				cleanup-and-exit 1
